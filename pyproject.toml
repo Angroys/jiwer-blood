@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jiwer-blood"
+version = "4.0.0"
+description = "jiwer 4.0.0 rebuilt in Blood: word and character error rates, alignments and transformations"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "Apache-2.0"
+license-files = ["LICENSE", "licenses/*"]
+dependencies = ["click>=8.1.8"]
+
+[project.scripts]
+jiwer-blood = "jiwer_blood.cli:cli"
+
+[tool.setuptools]
+packages = ["jiwer_blood"]
+
+[tool.setuptools.package-data]
+jiwer_blood = ["_core.dylib", "py.typed"]

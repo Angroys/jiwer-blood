@@ -1,0 +1,297 @@
+/// What the Python wrapper calls. Lists of texts arrive joined by a separator byte: NUL, or 255 if a text holds NUL.
+/// Every answer is 0 if the call was refused by a runtime check, so each function returns 1 or more on success.
+namespace wer
+
+priv const DONE: i64 = 1
+/// A text holds the separator.
+priv const SEPARATOR: i64 = 2
+/// The two sides have different numbers of sentences: `stats[0]` and `stats[1]`.
+priv const UNEVEN: i64 = 3
+/// An output is too short. `stats` says how long each must be.
+priv const ROOM: i64 = 4
+/// A number that Python would read in another way, such as a negative index.
+priv const ODD: i64 = 5
+
+/// All that a comparison finds.
+priv struct Totals {
+    /// Hits, substitutions, deletions, insertions.
+    sums: [u64; 4]
+    refs: u64
+    hyps: u64
+    /// `tag, i1, i2, j1, j2` for each chunk.
+    ops: Vec<i32>
+    /// Chunks of each pair.
+    counts: Vec<i32>
+}
+
+priv fn Totals.new() -> Totals { Totals { sums: [0; 4], refs: 0, hyps: 0, ops: [], counts: [] } }
+
+priv fn Totals.add(mut t: Totals, refs: u64, hyps: u64, rev: Vec<Chunk>, want: bool) {
+    t.refs += refs
+    t.hyps += hyps
+    let n = rev.len()
+    for k in 0..n {
+        let c = rev[n - 1 - k]
+        t.sums[c.tag.to_u64()] += if c.tag == INSERT { c.j2 - c.j1 } else { c.i2 - c.i1 }
+        if want {
+            t.ops.push(c.tag)
+            t.ops.push(c.i1.to_i32())
+            t.ops.push(c.i2.to_i32())
+            t.ops.push(c.j1.to_i32())
+            t.ops.push(c.j2.to_i32())
+        }
+    }
+    if want { t.counts.push(n.to_i32()) }
+}
+
+/// Writes the totals. `a` and `b` are the lengths of the two texts.
+priv fn Totals.finish(t: Totals, a: u64, b: u64, room: u64, mut nums: [i32], mut stats: [i64]) -> i64 {
+    for k in 0..4 { stats[k] = t.sums[k].to_i64() }
+    stats[4] = t.refs.to_i64()
+    stats[5] = t.hyps.to_i64()
+    stats[6] = t.ops.len().to_i64()
+    stats[7] = a.to_i64()
+    stats[8] = b.to_i64()
+    if a + b > room || t.ops.len() + t.counts.len() > nums.len() { return ROOM }
+    std.slice.copy_from(mut nums, t.ops)
+    std.slice.copy_from(mut nums[t.ops.len()..t.ops.len() + t.counts.len()], t.counts)
+    DONE
+}
+
+/// Compares lists of sentences after the transformations of `ref_steps` and `hyp_steps`.
+///
+/// `flags`: 1 compares characters, not words; 2 asks for the texts and chunks; bits 8 to 15 hold the
+/// separator and bits 16 up the Unicode version. `texts` gets the references and then the hypotheses, with
+/// a separator between all of them and words joined by a space; `nums` gets the chunks and then their number for each pair.
+@export("jw_compare")
+pub fn compare(refs: [u8], hyps: [u8], ref_steps: [u8], hyp_steps: [u8], ref_count: u64, hyp_count: u64,
+    flags: u64, seed: u64, mut stats: [i64], mut texts: [u8], mut nums: [i32]) -> i64 {
+    let by_char = flags & 1 != 0
+    let want = flags & 2 != 0
+    let sep = ((flags >> 8) & 255).to_u8()
+    let version = flags >> 16
+    let x = Text { buf: [], spans: [] }
+    let y = Text { buf: [], spans: [] }
+    if !split(refs, sep, ref_count, mut x.spans) || !split(hyps, sep, hyp_count, mut y.spans) { return SEPARATOR }
+    let x_ends = last_steps(ref_steps, by_char)
+    let y_ends = last_steps(hyp_steps, by_char)
+    if x_ends > 0 {
+        x.buf.push_bytes(refs)
+        x.run(ref_steps[0..x_ends], version, false)
+    }
+    if y_ends > 0 {
+        y.buf.push_bytes(hyps)
+        y.run(hyp_steps[0..y_ends], version, false)
+    }
+    if x.spans.len() == 0 { x.spans.push(Span { from: 0, to: 0 }) }
+    if y.spans.len() == 0 { y.spans.push(Span { from: 0, to: 0 }) }
+    if x.spans.len() != y.spans.len() {
+        stats[0] = x.spans.len().to_i64()
+        stats[1] = y.spans.len().to_i64()
+        return UNEVEN
+    }
+    let x_text: [u8] = if x_ends > 0 { x.buf.view_of() } else { refs }
+    let y_text: [u8] = if y_ends > 0 { y.buf.view_of() } else { hyps }
+    let t = Interner { slots: [], used: [], hash: [], from: [], size: [], bytes: [], mask: 0, seed: 0 }
+    let m = Matrix.new()
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    let rev: Vec<Chunk> = []
+    let jobs: Vec<Job> = []
+    let sums = Totals.new()
+    let ra: Vec<u8> = Vec.filled(x_text.len() + x.spans.len(), 0u8)
+    let hb: Vec<u8> = Vec.filled(y_text.len() + y.spans.len(), 0u8)
+    let oa: u64 = 0
+    let ob: u64 = 0
+    for q in 0..x.spans.len() {
+        let p = x.spans[q]
+        let r = y.spans[q]
+        a.clear()
+        b.clear()
+        if q > 0 {
+            ra[oa] = sep
+            hb[ob] = sep
+            oa += 1
+            ob += 1
+        }
+        t.begin((p.to - p.from + r.to - r.from) / (if by_char { 1 } else { 2 }) + 2, seed)
+        oa = symbols_of(x_text[p.from..p.to], by_char, x_ends < ref_steps.len(), mut ra.slice_mut(0, ra.len()), oa, mut t, mut a)
+        ob = symbols_of(y_text[r.from..r.to], by_char, y_ends < hyp_steps.len(), mut hb.slice_mut(0, hb.len()), ob, mut t, mut b)
+        align(a, b, t.hash.len() + (if by_char { 128 } else { 0 }), mut m, mut jobs, mut rev)
+        sums.add(a.len(), b.len(), rev, want)
+    }
+    if !want {
+        oa = 0
+        ob = 0
+    }
+    let gap: u64 = if want { 1 } else { 0 }
+    let r = sums.finish(oa + gap, ob, texts.len(), mut nums, mut stats)
+    if r == DONE && want {
+        std.slice.copy_bytes(mut texts, ra.view_of()[0..oa])
+        texts[oa] = sep
+        std.slice.copy_bytes(mut texts[oa + 1..oa + 1 + ob], hb.view_of()[0..ob])
+    }
+    r
+}
+
+/// Where the steps end that `symbols_of` does itself while it splits: white space at the end of a program.
+priv fn last_steps(steps: [u8], by_char: bool) -> u64 {
+    let i: u64 = 0
+    let last: u64 = 0
+    let before: u64 = 0
+    let n: u64 = 0
+    while i < steps.len() {
+        before = last
+        last = i
+        n += 1
+        let s = steps[i]
+        i += 1
+        if s == WHITE_SPACE { i += 1 }
+        if s == JOIN { i = argument(steps, i).to }
+        if s == SUBSTITUTE {
+            let k = std.bytes.load_u32_le(steps, i)
+            i += 4
+            for _ in 0..k { i = argument(steps, argument(steps, i).to).to }
+        }
+    }
+    if by_char && n > 0 && steps[last] == STRIP { return last }
+    if !by_char && n > 1 && steps[last] == STRIP && steps[before] == COLLAPSE { return before }
+    steps.len()
+}
+
+@inline
+priv fn symbols_of(s: [u8], by_char: bool, clean: bool, mut out: [u8], at: u64, mut t: Interner, mut ids: Vec<u32>) -> u64 {
+    if by_char { return chars(s, clean, mut out, at, mut t, mut ids) }
+    if clean { words(s, mut out, at, mut t, mut ids) } else { plain_words(s, mut out, at, mut t, mut ids) }
+}
+
+/// Compares sentences whose words are numbered already. `ids` holds the number of words of each
+/// reference, the same for each hypothesis, and then the words, each below `symbols`.
+@export("jw_compare_ids")
+pub fn compare_ids(ids: [u32], count: u64, symbols: u64, mut stats: [i64], mut nums: [i32]) -> i64 {
+    let m = Matrix.new()
+    // Small numbers for the words of one pair: `small_of` holds number + 1, or 0.
+    let small_of: Vec<u32> = Vec.filled(symbols, 0u32)
+    let seen: Vec<u32> = []
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    let rev: Vec<Chunk> = []
+    let jobs: Vec<Job> = []
+    let sums = Totals.new()
+    let at = count * 2
+    let from = at
+    for q in 0..count { from += ids[q].to_u64() }
+    for q in 0..count {
+        let n = ids[q].to_u64()
+        let k = ids[count + q].to_u64()
+        a.clear()
+        b.clear()
+        for s in seen { small_of[s.to_u64()] = 0 }
+        seen.clear()
+        for w in ids[at..at + n] { a.push(renumber(w, mut small_of, mut seen)) }
+        for w in ids[from..from + k] { b.push(renumber(w, mut small_of, mut seen)) }
+        at += n
+        from += k
+        align(a, b, seen.len(), mut m, mut jobs, mut rev)
+        sums.add(n, k, rev, nums.len() > 0)
+    }
+    sums.finish(0, 0, 0, mut nums, mut stats)
+}
+
+@inline
+priv fn renumber(w: u32, mut small_of: Vec<u32>, mut seen: Vec<u32>) -> u32 {
+    let i = w.to_u64()
+    if small_of[i] == 0 {
+        seen.push(w)
+        small_of[i] = seen.len().to_u32()
+    }
+    small_of[i] - 1
+}
+
+/// Applies `steps` to a list of `count` texts, or to one text if bit 0 of `flags` is set. Bit 1 asks
+/// for words, joined by a space. The other bits are as in `compare`. `stats` gets the number of texts
+/// and the length of `out`.
+@export("jw_apply")
+pub fn apply(texts: [u8], steps: [u8], count: u64, flags: u64, mut stats: [i64], mut out: [u8]) -> i64 {
+    let sep = ((flags >> 8) & 255).to_u8()
+    let t = Text { buf: [], spans: [] }
+    if !split(texts, sep, count, mut t.spans) { return SEPARATOR }
+    t.buf.push_bytes(texts)
+    t.run(steps, flags >> 16, flags & 1 != 0)
+    let need = if t.spans.len() > 0 { t.spans.len() - 1 } else { 0 }
+    for p in t.spans { need += p.to - p.from }
+    stats[0] = t.spans.len().to_i64()
+    stats[1] = need.to_i64()
+    if need > out.len() { return ROOM }
+    let o: u64 = 0
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        if k > 0 {
+            out[o] = sep
+            o += 1
+        }
+        if flags & 2 == 0 {
+            std.slice.copy_bytes(mut out[o..o + p.to - p.from], t.buf.view_of()[p.from..p.to])
+            o += p.to - p.from
+            continue
+        }
+        let start = o
+        for i in p.from..p.to {
+            let c = t.buf[i]
+            if c == ' ' && (o == start || out[o - 1] == ' ') { continue }
+            out[o] = c
+            o += 1
+        }
+        if o > start && out[o - 1] == ' ' { o -= 1 }
+    }
+    stats[1] = o.to_i64()
+    DONE
+}
+
+/// Writes all punctuation characters. Returns the length + 1.
+@export("jw_punctuation")
+pub fn punctuation(version: u64, mut out: [u8]) -> i64 {
+    let o: Vec<u8> = []
+    for c in 0u32..0x110000u32 {
+        if kind(version, c) & 1 == 0 { continue }
+        push_char(mut o, c)
+    }
+    if o.len() <= out.len() { std.slice.copy_bytes(mut out, o) }
+    o.len().to_i64() + 1
+}
+
+priv fn push_char(mut o: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        o.push(c.to_u8())
+        return
+    }
+    if c < 0x800 {
+        o.push((0xC0 | (c >> 6)).to_u8())
+    } else {
+        if c < 0x10000 {
+            o.push((0xE0 | (c >> 12)).to_u8())
+        } else {
+            o.push((0xF0 | (c >> 18)).to_u8())
+            o.push((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        o.push((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    o.push((0x80 | (c & 63)).to_u8())
+}
+
+test "a substitution and an insertion" {
+    let stats: [i64; 9] = [0; 9]
+    let texts: [u8; 64] = [0; 64]
+    let nums: [i32; 40] = [0; 40]
+    let steps: [u8; 2] = [COLLAPSE, STRIP]
+    assert compare(b"the cat  sat ", b"the bat sat down", steps, steps, 1, 1, 2, 7, mut stats, mut texts, mut nums) == DONE
+    assert stats == [2i64, 1, 0, 1, 3, 4, 20, 12, 16]
+}
+
+test "contractions and non-words" {
+    let stats: [i64; 9] = [0; 9]
+    let out: [u8; 64] = [0; 64]
+    let steps: [u8; 3] = [LOWER, CONTRACTIONS, NON_WORDS]
+    assert apply(b"I Can't <unk> LET'S", steps, 1, 0, mut stats, mut out) == DONE
+    assert out[0..21] == b"i can not  let us\0\0\0\0"
+}

@@ -1,0 +1,432 @@
+/// Edit alignments that choose between equally short paths as RapidFuzz does (Hyyro 2003, Hirschberg 1975).
+namespace wer
+
+/// Vertical deltas of the edit matrix, one row of `blocks` words per hypothesis symbol.
+pub struct Matrix {
+    pm: Vec<u64>
+    vp: Vec<u64>
+    vn: Vec<u64>
+    /// Whether every symbol has a row of `blocks` words in `pm`.
+    dense: bool
+    blocks: u64
+    /// Otherwise: the row of a frequent symbol, or 0, and the places of the others as chains.
+    row_of: Vec<u32>
+    head: Vec<u32>
+    next: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Chunk {
+    tag: i32
+    i1: u64
+    i2: u64
+    j1: u64
+    j2: u64
+}
+
+priv const EQUAL: i32 = 0
+priv const REPLACE: i32 = 1
+priv const DELETE: i32 = 2
+priv const INSERT: i32 = 3
+/// The largest `Matrix.pm`, in `u64`, with a row for every symbol.
+priv const DENSE_LIMIT: u64 = 262_144
+/// RapidFuzz halves a pair, which can change the path, when its own table would take this many bytes.
+priv const HALVE_AT: u64 = 1_048_576
+priv const FAR: u64 = 1 << 40
+
+/// A part of the pair to align: `a[a1..a2]` with `b[b1..b2]`, at most `most` steps apart.
+@derive(Copy)
+priv struct Job {
+    equal: bool
+    a1: u64
+    a2: u64
+    b1: u64
+    b2: u64
+    most: u64
+}
+
+pub fn Matrix.new() -> Matrix {
+    Matrix { pm: [], vp: [], vn: [], dense: true, blocks: 0, row_of: [], head: [], next: [] }
+}
+
+/// Makes `v` hold at least `n`.
+priv fn grow(mut v: Vec<u64>, n: u64) {
+    if v.len() < n { v = Vec.filled(if n > v.len() * 2 { n } else { v.len() * 2 }, 0u64) }
+}
+
+/// Bit-parallel Levenshtein (Hyyro 2003) for `a` of at most 64 symbols.
+@overflow(wrap)
+priv fn fill_one(b: [u32], pm: [u64], mut vps: [u64], mut vns: [u64]) {
+    let vp = std.u64.MAX
+    let vn: u64 = 0
+    for j in 0..b.len() {
+        let x = pm[b[j].to_u64()]
+        let d0 = (((x & vp) + vp) ^ vp) | x | vn
+        let hp = vn | ~(d0 | vp)
+        let hn = d0 & vp
+        hp = (hp << 1) | 1
+        hn = hn << 1
+        vp = hn | ~(d0 | hp)
+        vn = hp & d0
+        vps[j] = vp
+        vns[j] = vn
+    }
+}
+
+/// One row of the multi-word matrix, updating `vp` and `vn` and copying them to `vp2` and `vn2`.
+/// The slices all hold one word per block of the band.
+@overflow(wrap)
+@inline
+priv fn row(pm: [u64], mut vp: [u64], mut vn: [u64], mut vp2: [u64], mut vn2: [u64]) {
+    let hpc: u64 = 1
+    let hnc: u64 = 0
+    for k in 0..pm.len() {
+        let p = vp[k]
+        let m = vn[k]
+        let x = pm[k] | hnc
+        let d0 = (((x & p) + p) ^ p) | x | m
+        let hp = m | ~(d0 | p)
+        let hn = d0 & p
+        let hp2 = (hp << 1) | hpc
+        let hn2 = (hn << 1) | hnc
+        hpc = hp >> 63
+        hnc = hn >> 63
+        let np = hn2 | ~(d0 | hp2)
+        let nn = hp2 & d0
+        vp[k] = np
+        vn[k] = nn
+        vp2[k] = np
+        vn2[k] = nn
+    }
+}
+
+/// The first block of row `j` in a band of `band` cells to each side of the diagonal.
+@inline
+priv fn first_block(j: u64, band: u64) -> u64 { if j > band { (j - band) / 64 } else { 0 } }
+
+/// Where the symbols of `a` stand, one bit for each place and `blocks` words for a symbol. If that is too
+/// much, only frequent symbols have words of their own, and `mark` writes the places of the others
+/// when they are needed.
+priv fn Matrix.index(mut m: Matrix, a: [u32], symbols: u64) {
+    let blocks = (a.len() + 63) / 64
+    m.blocks = blocks
+    m.dense = symbols * blocks <= DENSE_LIMIT || blocks == 1
+    let rows = symbols
+    if !m.dense {
+        m.row_of = Vec.filled(symbols, 0u32)
+        for s in a { m.row_of[s.to_u64()] += 1 }
+        rows = 1
+        for s in 0..symbols {
+            if m.row_of[s].to_u64() * 2 >= blocks {
+                m.row_of[s] = rows.to_u32()
+                rows += 1
+            } else {
+                m.row_of[s] = 0
+            }
+        }
+        m.head = Vec.filled(symbols, 0u32)
+        m.next = Vec.filled(a.len(), 0u32)
+    }
+    grow(mut m.pm, rows * blocks)
+    std.slice.fill(mut m.pm.slice_mut(0, rows * blocks), 0u64)
+    for i in 0..a.len() {
+        let s = a[i].to_u64()
+        let row = if m.dense { s } else { m.row_of[s].to_u64() }
+        if m.dense || row > 0 {
+            m.pm[row * blocks + i / 64] |= 1u64 << (i % 64)
+        } else {
+            m.next[i] = m.head[s]
+            m.head[s] = (i + 1).to_u32()
+        }
+    }
+}
+
+/// Where the words of symbol `s` begin in `pm`. `unmark` has to follow before the next call.
+@inline
+priv fn Matrix.mark(mut m: Matrix, s: u64) -> u64 {
+    if m.dense { return s * m.blocks }
+    let row = m.row_of[s].to_u64()
+    if row > 0 { return row * m.blocks }
+    let at = m.head[s]
+    while at != 0 {
+        let i = (at - 1).to_u64()
+        m.pm[i / 64] |= 1u64 << (i % 64)
+        at = m.next[i]
+    }
+    0
+}
+
+@inline
+priv fn Matrix.unmark(mut m: Matrix, s: u64) {
+    if m.dense || m.row_of[s] != 0 { return }
+    let at = m.head[s]
+    while at != 0 {
+        let i = (at - 1).to_u64()
+        m.pm[i / 64] = 0
+        at = m.next[i]
+    }
+}
+
+/// Fills the vertical deltas for `a` against `b` near the diagonal, `width` words a row.
+/// Distances whose best path stays in the band are exact, the others are upper bounds.
+priv fn Matrix.fill(mut m: Matrix, a: [u32], b: [u32], band: u64, width: u64) {
+    let blocks = (a.len() + 63) / 64
+    grow(mut m.vp, width * b.len())
+    grow(mut m.vn, width * b.len())
+    if blocks == 1 {
+        fill_one(b, m.pm, mut m.vp.slice_mut(0, b.len()), mut m.vn.slice_mut(0, b.len()))
+        return
+    }
+    let vp: Vec<u64> = Vec.filled(blocks, std.u64.MAX)
+    let vn: Vec<u64> = Vec.filled(blocks, 0u64)
+    for j in 0..b.len() {
+        let s = b[j].to_u64()
+        let to = j * width
+        let lo = first_block(j, band)
+        let hi = std.num.min((j + band) / 64 + 1, blocks)
+        let n = hi - lo
+        let at = m.mark(s)
+        row(m.pm.view_of()[at + lo..at + hi], mut vp.slice_mut(lo, hi), mut vn.slice_mut(lo, hi),
+            mut m.vp.slice_mut(to, to + n), mut m.vn.slice_mut(to, to + n))
+        m.unmark(s)
+    }
+}
+
+/// Adds the step that ends at `(i2, j2)`, joined to the chunk after it if they have one tag.
+@inline
+priv fn step(mut rev: Vec<Chunk>, tag: i32, i1: u64, i2: u64, j1: u64, j2: u64) {
+    let n = rev.len()
+    if n > 0 && rev[n - 1].tag == tag {
+        rev[n - 1].i1 = i1
+        rev[n - 1].j1 = j1
+    } else {
+        rev.push(Chunk { tag: tag, i1: i1, i2: i2, j1: j1, j2: j2 })
+    }
+}
+
+/// The next band to try when a path in `band` costs `cost`, which is as much as the band or more. A path in a
+/// narrow band can cost far more than the distance, so the band grows step by step.
+priv fn wider(band: u64, cost: u64, whole: u64) -> u64 { std.num.min(whole, std.num.min(cost + 1, band * 4)) }
+
+/// Aligns one part with a table of the band around the diagonal, adding its chunks from last to first.
+/// `known` bounds the distance, or is `FAR`.
+priv fn small(a: [u32], b: [u32], symbols: u64, p: Job, known: u64, mut m: Matrix, mut rev: Vec<Chunk>) {
+    let n = p.a2 - p.a1
+    let k = p.b2 - p.b1
+    let col = n
+    let r = k
+    if n > 0 && k > 0 {
+        let x = a[p.a1..p.a2]
+        let y = b[p.b1..p.b2]
+        let blocks = (n + 63) / 64
+        let whole = std.num.max(n, k) + 1
+        let band = whole
+        if blocks > 4 {
+            let guess = if known < FAR { known + 1 } else { (if n > k { n - k } else { k - n }) + 64 }
+            band = std.num.min(whole, guess)
+        }
+        m.index(x, symbols)
+        let width: u64 = 0
+        while true {
+            width = std.num.min(blocks, band / 32 + 2)
+            m.fill(x, y, band, width)
+            if band >= whole || known < band { break }
+            // Any path's cost bounds the distance, and a band wider than the distance is exact.
+            let cost = m.cost(x, y, band, width)
+            if cost < band { break }
+            band = wider(band, cost, whole)
+        }
+        while r > 0 && col > 0 {
+            let move_to = m.back(col, r, band, width)
+            let i = p.a1 + col
+            let j = p.b1 + r
+            if move_to == DELETE {
+                step(mut rev, DELETE, i - 1, i, j, j)
+                col -= 1
+            } else if move_to == INSERT {
+                step(mut rev, INSERT, i, i, j - 1, j)
+                r -= 1
+            } else {
+                step(mut rev, if a[i - 1] == b[j - 1] { EQUAL } else { REPLACE }, i - 1, i, j - 1, j)
+                col -= 1
+                r -= 1
+            }
+        }
+    }
+    if col > 0 { step(mut rev, DELETE, p.a1, p.a1 + col, p.b1 + r, p.b1 + r) }
+    if r > 0 { step(mut rev, INSERT, p.a1, p.a1, p.b1, p.b1 + r) }
+}
+
+/// The last step of the path to `(col, r)`: `DELETE`, `INSERT` or, for a pair of symbols, `EQUAL`.
+@inline
+priv fn Matrix.back(m: Matrix, col: u64, r: u64, band: u64, width: u64) -> i32 {
+    let block = (col - 1) / 64
+    let lo = first_block(r - 1, band)
+    let bit = 1u64 << ((col - 1) % 64)
+    if block >= lo && (block >= lo + width || m.vp[(r - 1) * width + block - lo] & bit != 0) { return DELETE }
+    if block < lo { return INSERT }
+    if r > 1 {
+        let up = first_block(r - 2, band)
+        if block < up + width && m.vn[(r - 2) * width + block - up] & bit != 0 { return INSERT }
+    }
+    EQUAL
+}
+
+/// The cost of the path in the table.
+priv fn Matrix.cost(m: Matrix, a: [u32], b: [u32], band: u64, width: u64) -> u64 {
+    let col = a.len()
+    let r = b.len()
+    let cost: u64 = 0
+    while r > 0 && col > 0 {
+        let move_to = m.back(col, r, band, width)
+        if move_to == DELETE {
+            col -= 1
+            cost += 1
+        } else if move_to == INSERT {
+            r -= 1
+            cost += 1
+        } else {
+            col -= 1
+            r -= 1
+            if a[col] != b[r] { cost += 1 }
+        }
+    }
+    cost + col + r
+}
+
+/// The distance from `b` to each beginning of `a`, in a band. Outside the band it is `FAR` or more.
+priv fn Matrix.edge(mut m: Matrix, a: [u32], b: [u32], symbols: u64, band: u64) -> Vec<u64> {
+    let blocks = (a.len() + 63) / 64
+    m.index(a, symbols)
+    let vp: Vec<u64> = Vec.filled(blocks, std.u64.MAX)
+    let vn: Vec<u64> = Vec.filled(blocks, 0u64)
+    let left: u64 = 0
+    let old: u64 = 0
+    let hi: u64 = 0
+    for j in 0..b.len() {
+        let s = b[j].to_u64()
+        let lo = first_block(j, band)
+        hi = std.num.min((j + band) / 64 + 1, blocks)
+        // `left` is the distance at the left end of the band.
+        while old < lo {
+            left = left + vp[old].popcount() - vn[old].popcount()
+            old += 1
+        }
+        left += 1
+        let at = m.mark(s)
+        last_row(m.pm.view_of()[at + lo..at + hi], mut vp.slice_mut(lo, hi), mut vn.slice_mut(lo, hi))
+        m.unmark(s)
+    }
+    let out: Vec<u64> = Vec.filled(a.len() + 1, FAR)
+    let at = old * 64
+    let d = left
+    out[at] = d
+    for i in at..std.num.min(a.len(), hi * 64) {
+        d = d + ((vp[i / 64] >> (i % 64)) & 1) - ((vn[i / 64] >> (i % 64)) & 1)
+        out[i + 1] = d
+    }
+    out
+}
+
+/// `row` without a table.
+@overflow(wrap)
+@inline
+priv fn last_row(pm: [u64], mut vp: [u64], mut vn: [u64]) {
+    let hpc: u64 = 1
+    let hnc: u64 = 0
+    for k in 0..pm.len() {
+        let p = vp[k]
+        let m = vn[k]
+        let x = pm[k] | hnc
+        let d0 = (((x & p) + p) ^ p) | x | m
+        let hp = m | ~(d0 | p)
+        let hn = d0 & p
+        let hp2 = (hp << 1) | hpc
+        let hn2 = (hn << 1) | hnc
+        hpc = hp >> 63
+        hnc = hn >> 63
+        vp[k] = hn2 | ~(d0 | hp2)
+        vn[k] = hp2 & d0
+    }
+}
+
+priv fn reversed(s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s[s.len() - 1 - i]) }
+    out
+}
+
+@derive(Copy)
+priv struct Cut { at: u64, left: u64, right: u64 }
+
+/// The first place in `a` where a shortest path crosses the middle of `b`, and the distances on both sides.
+priv fn Matrix.halve(mut m: Matrix, a: [u32], b: [u32], symbols: u64, known: u64) -> Cut {
+    let half = b.len() / 2
+    let ra = reversed(a)
+    let rb = reversed(b[half..b.len()])
+    let n = a.len()
+    let whole = std.num.max(n, b.len()) + 1
+    let guess = if known < FAR { known + 1 } else { (if n > b.len() { n - b.len() } else { b.len() - n }) + 64 }
+    let band = std.num.min(whole, guess)
+    while true {
+        let left = m.edge(a, b[0..half], symbols, band)
+        let right = m.edge(ra, rb, symbols, band)
+        let best = Cut { at: 0, left: FAR, right: FAR }
+        for i in 0..=n {
+            if left[i] + right[n - i] < best.left + best.right { best = Cut { at: i, left: left[i], right: right[n - i] } }
+        }
+        let cost = best.left + best.right
+        if band >= whole || cost < band { return best }
+        band = wider(band, cost, whole)
+    }
+    Cut { at: 0, left: 0, right: 0 }
+}
+
+/// Aligns `a` with `b`. `rev` gets the chunks from last to first.
+priv fn align(a: [u32], b: [u32], symbols: u64, mut m: Matrix, mut jobs: Vec<Job>, mut rev: Vec<Chunk>) {
+    rev.clear()
+    jobs.clear()
+    jobs.push(Job { equal: false, a1: 0, a2: a.len(), b1: 0, b2: b.len(), most: FAR })
+    while jobs.len() > 0 {
+        let p = jobs[jobs.len() - 1]
+        jobs.truncate(jobs.len() - 1)
+        if p.equal {
+            step(mut rev, EQUAL, p.a1, p.a2, p.b1, p.b2)
+            continue
+        }
+        let a1 = p.a1
+        let b1 = p.b1
+        let a2 = p.a2
+        let b2 = p.b2
+        while a1 < a2 && b1 < b2 && a[a1] == b[b1] {
+            a1 += 1
+            b1 += 1
+        }
+        while a2 > a1 && b2 > b1 && a[a2 - 1] == b[b2 - 1] {
+            a2 -= 1
+            b2 -= 1
+        }
+        if a2 < p.a2 { step(mut rev, EQUAL, a2, p.a2, b2, p.b2) }
+        let n = a2 - a1
+        let k = b2 - b1
+        let most = std.num.min(p.most, std.num.max(n, k))
+        let inner = Job { equal: false, a1: a1, a2: a2, b1: b1, b2: b2, most: most }
+        let halve = n >= 65 && k >= 10 && 2 * std.num.min(n, 2 * most + 1) * k / 8 >= HALVE_AT
+        if a1 > p.a1 {
+            let same = Job { equal: true, a1: p.a1, a2: a1, b1: p.b1, b2: b1, most: 0 }
+            if halve { jobs.push(same) } else {
+                small(a, b, symbols, inner, p.most, mut m, mut rev)
+                step(mut rev, EQUAL, p.a1, a1, p.b1, b1)
+                continue
+            }
+        }
+        if !halve {
+            small(a, b, symbols, inner, p.most, mut m, mut rev)
+            continue
+        }
+        let c = m.halve(a[a1..a2], b[b1..b2], symbols, p.most)
+        let half = b1 + k / 2
+        jobs.push(Job { equal: false, a1: a1, a2: a1 + c.at, b1: b1, b2: half, most: c.left })
+        jobs.push(Job { equal: false, a1: a1 + c.at, a2: a2, b1: half, b2: b2, most: c.right })
+    }
+}

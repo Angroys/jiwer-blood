@@ -1,0 +1,4 @@
+Package {
+    name: "wer"
+    ffi: Ffi { symbols: ["jw_*"] }
+}
