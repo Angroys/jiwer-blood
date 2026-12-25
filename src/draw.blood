@@ -1,0 +1,151 @@
+/// Alignments as text.
+namespace wer
+
+/// Sentences for `draw`. `nums` holds, for each: its number, the number of reference words,
+/// of hypothesis words and of chunks, and the chunks as `tag, i1, i2, j1, j2`. `text` holds all words.
+priv struct Reader {
+    at: u64
+    word: u64
+    refs: Span
+    hyps: Span
+    chunks: u64
+}
+
+priv fn Reader.next(mut r: Reader, nums: [i64]) -> i64 {
+    let number = nums[r.at]
+    let n = nums[r.at + 1].to_u64()
+    let k = nums[r.at + 2].to_u64()
+    r.chunks = nums[r.at + 3].to_u64()
+    r.refs = Span { from: r.word, to: r.word + n }
+    r.hyps = Span { from: r.word + n, to: r.word + n + k }
+    r.word += n + k
+    r.at += 4
+    number
+}
+
+/// `words[from..to]` as Python slices it, for numbers that are not negative.
+@inline
+priv fn part(words: Span, from: i64, to: i64) -> Span {
+    let n = words.to - words.from
+    let a = std.num.min(from.to_u64(), n)
+    let b = std.num.min(to.to_u64(), n)
+    Span { from: words.from + a, to: words.from + std.num.max(a, b) }
+}
+
+priv fn read_words(text: [u8], sep: u8, count: u64, mut words: Vec<Span>) -> bool {
+    if count == 0 { return true }
+    split(text, sep, count, mut words)
+}
+
+/// Characters in `s`.
+@inline
+priv fn length(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in s { n += if c & 0xC0 == 0x80 { 0 } else { 1 } }
+    n
+}
+
+priv fn repeat(mut o: Vec<u8>, c: u8, n: u64) { for _ in 0..n { o.push(c) } }
+
+/// `s`, `size` characters long, at the right of `n` columns.
+priv fn cell(mut o: Vec<u8>, s: [u8], size: u64, n: u64) {
+    repeat(mut o, ' ', n - size)
+    o.push_bytes(s)
+}
+
+priv struct Lines { refs: Vec<u8>, hyps: Vec<u8>, marks: Vec<u8> }
+
+priv fn Lines.start(mut l: Lines) {
+    l.refs.clear()
+    l.hyps.clear()
+    l.marks.clear()
+    l.refs.push_bytes(b"REF: ")
+    l.hyps.push_bytes(b"HYP: ")
+    l.marks.push_bytes(b"     ")
+}
+
+/// Adds the three lines without their last `cut` spaces.
+priv fn Lines.finish(l: Lines, cut: u64, mut out: Vec<u8>) {
+    out.push_bytes(l.refs.view_of()[0..l.refs.len() - cut])
+    out.push('\n')
+    out.push_bytes(l.hyps.view_of()[0..l.hyps.len() - cut])
+    out.push('\n')
+    out.push_bytes(l.marks.view_of()[0..l.marks.len() - cut])
+    out.push('\n')
+}
+
+priv const STAR: [u8; 1] = [42]
+
+/// Draws `count` sentences. `flags`: 1 for characters; bits 8 to 15 hold the separator. `line` is the
+/// longest line if `limited`. Returns the length + 1, `-SEPARATOR` or `-ODD`.
+@export("jw_draw")
+pub fn draw(nums: [i64], text: [u8], count: u64, words_count: u64, flags: u64, line: i64, limited: u32, mut out: [u8]) -> i64 {
+    let words: Vec<Span> = []
+    if !read_words(text, ((flags >> 8) & 255).to_u8(), words_count, mut words) { return -SEPARATOR }
+    let cut: u64 = if flags & 1 != 0 { 0 } else { 1 }
+    let o: Vec<u8> = Vec.with_capacity(text.len() * 4 + 64)
+    let l = Lines { refs: [], hyps: [], marks: [] }
+    let r = Reader { at: 0, word: 0, refs: Span { from: 0, to: 0 }, hyps: Span { from: 0, to: 0 }, chunks: 0 }
+    let star: [u8] = STAR
+    for _ in 0..count {
+        let number = r.next(nums)
+        o.push_bytes(b"=== SENTENCE ")
+        push_number(mut o, number.to_u64())
+        o.push_bytes(b" ===\n\n")
+        l.start()
+        let column: u64 = 5
+        for _ in 0..r.chunks {
+            let c = nums[r.at..r.at + 5]
+            r.at += 5
+            if c[1] < 0 || c[2] < 0 || c[3] < 0 || c[4] < 0 { return -ODD }
+            let tag = c[0].to_i32()
+            let x = part(r.refs, c[1], c[2])
+            let y = part(r.hyps, c[3], c[4])
+            let n = if tag == DELETE { x.to - x.from } else { y.to - y.from }
+            if tag == EQUAL || tag == REPLACE { n = std.num.min(n, x.to - x.from) }
+            let mark: u8 = if tag == EQUAL { ' ' } else if tag == REPLACE { 'S' } else if tag == DELETE { 'D' } else { 'I' }
+            for i in 0..n {
+                let a: [u8] = star
+                let b: [u8] = star
+                if tag != INSERT {
+                    let w = words[x.from + i]
+                    a = text[w.from..w.to]
+                }
+                if tag != DELETE {
+                    let w = words[y.from + i]
+                    b = text[w.from..w.to]
+                }
+                let la = length(a)
+                let lb = length(b)
+                let size = std.num.max(std.num.max(la, lb), 1)
+                if limited != 0 && (column + size).to_i64() > line {
+                    l.finish(cut, mut o)
+                    o.push('\n')
+                    l.start()
+                    column = 5
+                }
+                let a_star = la == 1 && a[0] == '*'
+                let b_star = !a_star && lb == 1 && b[0] == '*'
+                if a_star { repeat(mut l.refs, '*', size) } else { cell(mut l.refs, a, la, size) }
+                if b_star { repeat(mut l.hyps, '*', size) } else { cell(mut l.hyps, b, lb, size) }
+                repeat(mut l.marks, ' ', size - 1)
+                l.marks.push(mark)
+                column += size + cut
+                if cut == 1 {
+                    l.refs.push(' ')
+                    l.hyps.push(' ')
+                    l.marks.push(' ')
+                }
+            }
+        }
+        l.finish(cut, mut o)
+        o.push('\n')
+    }
+    if o.len() <= out.len() { std.slice.copy_bytes(mut out, o) }
+    o.len().to_i64() + 1
+}
+
+priv fn push_number(mut o: Vec<u8>, n: u64) {
+    if n >= 10 { push_number(mut o, n / 10) }
+    o.push((48 + n % 10).to_u8())
+}

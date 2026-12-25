@@ -1,0 +1,580 @@
+/// Words, characters and the text transformations of jiwer, over UTF-8 text.
+/// Text may hold lone surrogates in their three-byte form, as Python strings can.
+namespace wer
+
+/// One sentence-pair's symbols: `ids` numbers equal words (or characters) alike.
+pub struct Interner {
+    /// Open-addressing table of `id + 1`, 0 when free.
+    slots: Vec<u32>
+    /// Slots taken by the current pair.
+    used: Vec<u64>
+    hash: Vec<u64>
+    /// Where the first copy of each symbol starts in `bytes`.
+    from: Vec<u64>
+    size: Vec<u64>
+    bytes: Vec<u8>
+    mask: u64
+    /// Random for each process, so that nobody can prepare texts whose words all collide.
+    seed: u64
+}
+
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+
+/// Sentences: parts of `buf`, in order.
+pub struct Text {
+    buf: Vec<u8>
+    spans: Vec<Span>
+}
+
+// Steps of a program, one byte each and then their arguments. `transforms.py` writes them.
+priv const COLLAPSE: u8 = 1
+priv const STRIP: u8 = 2
+/// Then 1 to put a space in place of white space, 0 to remove it.
+priv const WHITE_SPACE: u8 = 3
+priv const PUNCTUATION: u8 = 4
+priv const LOWER: u8 = 5
+priv const UPPER: u8 = 6
+priv const CONTRACTIONS: u8 = 7
+priv const NON_WORDS: u8 = 8
+priv const DROP_EMPTY: u8 = 9
+/// Then the delimiter: `u32` length and bytes.
+priv const JOIN: u8 = 10
+/// Then a `u32` count, and for each word its old and new text as in `JOIN`.
+priv const SUBSTITUTE: u8 = 11
+
+/// Bytes in the Unicode white space at `i` as Python's `str.isspace` defines it, or 0.
+@inline
+priv fn space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c > 32 && c < 0xC2 { return 0 }
+    if c <= 32 { return if c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 } }
+    wide_space_len(s, i)
+}
+
+priv fn wide_space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == 0xC2 {
+        return if i + 1 < s.len() && (s[i + 1] == 0x85 || s[i + 1] == 0xA0) { 2 } else { 0 }
+    }
+    if c < 0xE1 || c > 0xE3 || i + 2 >= s.len() { return 0 }
+    let d = s[i + 1]
+    let e = s[i + 2]
+    if c == 0xE1 { return if d == 0x9A && e == 0x80 { 3 } else { 0 } }
+    if c == 0xE3 { return if d == 0x80 && e == 0x80 { 3 } else { 0 } }
+    if d == 0x81 { return if e == 0x9F { 3 } else { 0 } }
+    if d != 0x80 { return 0 }
+    if e <= 0x8A || e == 0xA8 || e == 0xA9 || e == 0xAF { 3 } else { 0 }
+}
+
+pub fn Interner.begin(mut t: Interner, symbols: u64, seed: u64) {
+    t.seed = seed
+    for s in t.used { t.slots[s] = 0 }
+    t.used.clear()
+    t.hash.clear()
+    t.from.clear()
+    t.size.clear()
+    t.bytes.clear()
+    let cap: u64 = 64
+    while cap < symbols * 2 { cap *= 2 }
+    if t.slots.len() < cap { t.slots = Vec.filled(cap, 0u32) }
+    t.mask = t.slots.len() - 1
+}
+
+@overflow(wrap)
+pub fn Interner.id(mut t: Interner, word: [u8], h0: u64) -> u32 {
+    let h = h0 ^ (h0 >> 29)
+    let s = h & t.mask
+    while true {
+        let e = t.slots[s]
+        if e == 0 { break }
+        let k = (e - 1).to_u64()
+        if t.hash[k] == h && t.size[k] == word.len() {
+            let f = t.from[k]
+            let same = t.bytes.view_of()[f..f + word.len()] == word
+            if same { return e - 1 }
+        }
+        s = (s + 1) & t.mask
+    }
+    let id = t.hash.len().to_u32()
+    t.slots[s] = id + 1
+    t.used.push(s)
+    t.hash.push(h)
+    t.from.push(t.bytes.len())
+    t.size.push(word.len())
+    t.bytes.push_bytes(word)
+    id
+}
+
+/// Strips `src`, collapses runs of white space as jiwer does, writes the words with one space
+/// between them to `out` from `at`, and appends their numbers to `ids`. Returns the new end.
+@overflow(wrap)
+priv fn words(src: [u8], mut out: [u8], at: u64, mut t: Interner, mut ids: Vec<u32>) -> u64 {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let w = space_len(src, i)
+        if w == 0 { break }
+        i += w
+    }
+    let o = at
+    let start = at
+    let h: u64 = t.seed
+    while i < n {
+        let w = space_len(src, i)
+        if w == 0 {
+            let c = src[i]
+            out[o] = c
+            h = (h ^ c.to_u64()) * 0x9E37_79B9_7F4A_7C15
+            h = h ^ (h >> 32)
+            o += 1
+            i += 1
+            continue
+        }
+        let j = i + w
+        let run: u64 = 1
+        while j < n {
+            let v = space_len(src, j)
+            if v == 0 { break }
+            j += v
+            run += 1
+        }
+        if j == n { break }
+        if run > 1 || src[i] == ' ' {
+            ids.push(t.id(out[start..o], h))
+            out[o] = ' '
+            o += 1
+            start = o
+            h = t.seed
+        } else {
+            for k in i..j {
+                out[o] = src[k]
+                h = (h ^ src[k].to_u64()) * 0x9E37_79B9_7F4A_7C15
+                h = h ^ (h >> 32)
+                o += 1
+            }
+        }
+        i = j
+    }
+    if o > start { ids.push(t.id(out[start..o], h)) }
+    o
+}
+
+/// Copies the words of `src`, which only spaces separate, as `words` does.
+@overflow(wrap)
+priv fn plain_words(src: [u8], mut out: [u8], at: u64, mut t: Interner, mut ids: Vec<u32>) -> u64 {
+    let o = at
+    let start = at
+    let h = t.seed
+    for c in src {
+        if c == ' ' {
+            if o > start {
+                ids.push(t.id(out[start..o], h))
+                out[o] = ' '
+                o += 1
+                start = o
+                h = t.seed
+            }
+            continue
+        }
+        out[o] = c
+        h = (h ^ c.to_u64()) * 0x9E37_79B9_7F4A_7C15
+        h = h ^ (h >> 32)
+        o += 1
+    }
+    if o > start {
+        ids.push(t.id(out[start..o], h))
+        return o
+    }
+    if start > at { start - 1 } else { at }
+}
+
+/// Copies `src` to `out` from `at`, stripped if `strip`, and appends one number for each character.
+@overflow(wrap)
+priv fn chars(src: [u8], strip: bool, mut out: [u8], at: u64, mut t: Interner, mut ids: Vec<u32>) -> u64 {
+    let n = src.len()
+    let i: u64 = 0
+    while strip && i < n {
+        let w = space_len(src, i)
+        if w == 0 { break }
+        i += w
+    }
+    let o = at
+    let end = at
+    let keep = ids.len()
+    while i < n {
+        let c = src[i]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if size == 1 {
+            out[o] = c
+            ids.push(c.to_u32())
+        } else {
+            let v = (c.to_u32())
+            for k in 0..size {
+                out[o + k] = src[i + k]
+                if k > 0 { v = (v << 8) | src[i + k].to_u32() }
+            }
+            let h = (v.to_u64() ^ t.seed) * 0x9E37_79B9_7F4A_7C15
+            ids.push(128 + t.id(src[i..i + size], h ^ (h >> 32)))
+        }
+        o += size
+        if !strip || space_len(src, i) == 0 {
+            end = o
+            keep = ids.len()
+        }
+        i += size
+    }
+    ids.truncate(keep)
+    end
+}
+
+// ---- transformations ----
+
+/// The character that starts at `i`.
+@inline
+@overflow(wrap)
+priv fn char_at(s: [u8], i: u64) -> u32 {
+    let a = s[i].to_u32()
+    if a < 0x80 { return a }
+    let b = s[i + 1].to_u32() & 63
+    if a < 0xE0 { return ((a & 31) << 6) | b }
+    let c = s[i + 2].to_u32() & 63
+    if a < 0xF0 { return ((a & 15) << 12) | (b << 6) | c }
+    ((a & 7) << 18) | (b << 12) | (c << 6) | (s[i + 3].to_u32() & 63)
+}
+
+@inline
+priv fn width(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
+
+@inline
+priv fn kind(version: u64, c: u32) -> u8 {
+    PAGES[PAGE_OF[version * 4352 + (c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()]
+}
+
+/// Whether one side of `i` in `s` is part of a word and the other is not: `\b` of Python's `re`.
+priv fn boundary(s: [u8], i: u64, version: u64) -> bool {
+    let before = false
+    if i > 0 {
+        let p = i - 1
+        while s[p] & 0xC0 == 0x80 { p -= 1 }
+        before = kind(version, char_at(s, p)) & 2 != 0
+    }
+    before != (i < s.len() && kind(version, char_at(s, i)) & 2 != 0)
+}
+
+/// Where `key` next stands as a whole word in `s`, or the end.
+priv fn find_word(s: [u8], from: u64, key: [u8], version: u64) -> u64 {
+    let i = from
+    while i + key.len() <= s.len() {
+        if s[i] == key[0] {
+            let same = s[i..i + key.len()] == key
+            if same && boundary(s, i, version) && boundary(s, i + key.len(), version) { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn Text.substitute(mut t: Text, key: [u8], value: [u8], version: u64) {
+    let first = t.spans.len()
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        if find_word(t.buf.view_of()[p.from..p.to], 0, key, version) < p.to - p.from {
+            first = k
+            break
+        }
+    }
+    if first == t.spans.len() { return }
+    let out: Vec<u8> = Vec.with_capacity(t.buf.len() + 64)
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let s = t.buf.view_of()[p.from..p.to]
+        let start = out.len()
+        let i: u64 = 0
+        while k >= first {
+            let j = find_word(s, i, key, version)
+            if j == s.len() { break }
+            out.push_bytes(s[i..j])
+            out.push_bytes(value)
+            i = j + key.len()
+        }
+        out.push_bytes(s[i..s.len()])
+        t.spans[k] = Span { from: start, to: out.len() }
+    }
+    t.buf = out
+}
+
+priv fn Text.collapse(mut t: Text) {
+    let o: u64 = 0
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let start = o
+        let i = p.from
+        while i < p.to {
+            let w = space_len(t.buf, i)
+            if w == 0 {
+                t.buf[o] = t.buf[i]
+                o += 1
+                i += 1
+                continue
+            }
+            let j = i + w
+            while j < p.to {
+                let v = space_len(t.buf, j)
+                if v == 0 { break }
+                j += v
+            }
+            if j > i + w {
+                t.buf[o] = ' '
+                o += 1
+            } else {
+                for q in i..j {
+                    t.buf[o] = t.buf[q]
+                    o += 1
+                }
+            }
+            i = j
+        }
+        t.spans[k] = Span { from: start, to: o }
+    }
+}
+
+priv fn stripped(s: [u8], p: Span) -> Span {
+    let from = p.from
+    while from < p.to {
+        let w = space_len(s, from)
+        if w == 0 { break }
+        from += w
+    }
+    let to = p.to
+    while to > from {
+        let q = to - 1
+        while s[q] & 0xC0 == 0x80 { q -= 1 }
+        if space_len(s, q) == 0 { break }
+        to = q
+    }
+    Span { from: from, to: to }
+}
+
+/// Removes ASCII white space, or puts a space in place of each.
+priv fn Text.white_space(mut t: Text, by_space: bool) {
+    let o: u64 = 0
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let start = o
+        for i in p.from..p.to {
+            let c = t.buf[i]
+            if c == ' ' || (c >= 9 && c <= 13) {
+                if !by_space { continue }
+                c = ' '
+            }
+            t.buf[o] = c
+            o += 1
+        }
+        t.spans[k] = Span { from: start, to: o }
+    }
+}
+
+priv fn Text.punctuation(mut t: Text, version: u64) {
+    let o: u64 = 0
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let start = o
+        let i = p.from
+        while i < p.to {
+            let n = width(t.buf[i])
+            if kind(version, char_at(t.buf, i)) & 1 == 0 {
+                for q in i..i + n {
+                    t.buf[o] = t.buf[q]
+                    o += 1
+                }
+            }
+            i += n
+        }
+        t.spans[k] = Span { from: start, to: o }
+    }
+}
+
+/// Removes `<..>` and `[..]`, where either end can close either start.
+priv fn Text.non_words(mut t: Text) {
+    let o: u64 = 0
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let start = o
+        let i = p.from
+        let closes = true
+        while i < p.to {
+            let c = t.buf[i]
+            if closes && (c == '<' || c == '[') {
+                let j = i + 1
+                while j < p.to && t.buf[j] != '>' && t.buf[j] != ']' { j += 1 }
+                if j < p.to {
+                    i = j + 1
+                    continue
+                }
+                closes = false
+            }
+            t.buf[o] = c
+            o += 1
+            i += 1
+        }
+        t.spans[k] = Span { from: start, to: o }
+    }
+}
+
+@inline
+priv fn ends(s: [u8], at: u64, a: u8, b: u8, c: u8) -> bool {
+    at >= 3 && s[at - 3] == a && s[at - 2] == b && s[at - 1] == c
+}
+
+/// jiwer replaces eleven patterns one after the other. Each holds one apostrophe and none makes a new
+/// match for another, so one pass over the apostrophes gives the same text.
+priv fn Text.contractions(mut t: Text) {
+    if std.bytes.count_byte(t.buf, '\'') == 0 { return }
+    let out: Vec<u8> = Vec.with_capacity(t.buf.len() + t.buf.len() / 4 + 16)
+    for k in 0..t.spans.len() {
+        let p = t.spans[k]
+        let s = t.buf.view_of()[p.from..p.to]
+        let start = out.len()
+        let done: u64 = 0
+        let i: u64 = 0
+        while i + 1 < s.len() {
+            if s[i] != '\'' {
+                i += 1
+                continue
+            }
+            let a = s[i + 1]
+            let b: u8 = if i + 2 < s.len() { s[i + 2] } else { 0 }
+            let cut: u64 = 0
+            let size: u64 = 2
+            let text: [u8] = b""
+            if a == 't' {
+                text = b" not"
+                if ends(s, i, 'w', 'o', 'n') {
+                    cut = 2
+                    text = b"ill not"
+                } else if i > 0 && s[i - 1] == 'n' && !ends(s, i, 'c', 'a', 'n') {
+                    cut = 1
+                }
+            } else if a == 's' {
+                text = if ends(s, i, 'l', 'e', 't') { b" us" } else { b" is" }
+            } else if a == 'd' {
+                text = b" would"
+            } else if a == 'm' {
+                text = b" am"
+            } else {
+                size = 3
+                if a == 'r' && b == 'e' { text = b" are" }
+                if a == 'l' && b == 'l' { text = b" will" }
+                if a == 'v' && b == 'e' { text = b" have" }
+            }
+            if text.len() == 0 {
+                i += 1
+                continue
+            }
+            out.push_bytes(s[done..i - cut])
+            out.push_bytes(text)
+            i += size
+            done = i
+        }
+        out.push_bytes(s[done..s.len()])
+        t.spans[k] = Span { from: start, to: out.len() }
+    }
+    t.buf = out
+}
+
+priv fn Text.drop_empty(mut t: Text) {
+    let kept: Vec<Span> = []
+    for p in t.spans {
+        let q = stripped(t.buf, p)
+        if q.to > q.from { kept.push(p) }
+    }
+    t.spans = kept
+}
+
+/// One sentence of all that are not empty, or none.
+priv fn Text.join(mut t: Text, delimiter: [u8]) {
+    let out: Vec<u8> = Vec.with_capacity(t.buf.len() + t.spans.len() * delimiter.len())
+    let any = false
+    for p in t.spans {
+        if p.to == p.from { continue }
+        if any { out.push_bytes(delimiter) }
+        any = true
+        out.push_bytes(t.buf.view_of()[p.from..p.to])
+    }
+    t.spans.clear()
+    if any { t.spans.push(Span { from: 0, to: out.len() }) }
+    t.buf = out
+}
+
+/// The length at `at` in a program, and the text after it.
+priv fn argument(program: [u8], at: u64) -> Span {
+    let n = std.bytes.load_u32_le(program, at).to_u64()
+    Span { from: at + 4, to: at + 4 + n }
+}
+
+/// Runs the steps of `program`. `lone` says that the text is one string and not a list of strings.
+pub fn Text.run(mut t: Text, program: [u8], version: u64, lone: bool) {
+    let i: u64 = 0
+    while i < program.len() {
+        let step = program[i]
+        i += 1
+        if step == COLLAPSE {
+            t.collapse()
+        } else if step == STRIP || (step == DROP_EMPTY && lone) {
+            for k in 0..t.spans.len() { t.spans[k] = stripped(t.buf, t.spans[k]) }
+        } else if step == WHITE_SPACE {
+            t.white_space(program[i] != 0)
+            i += 1
+        } else if step == PUNCTUATION {
+            t.punctuation(version)
+        } else if step == LOWER {
+            for q in 0..t.buf.len() {
+                let c = t.buf[q]
+                t.buf[q] = if c >= 'A' && c <= 'Z' { c | 32 } else { c }
+            }
+        } else if step == UPPER {
+            for q in 0..t.buf.len() {
+                let c = t.buf[q]
+                t.buf[q] = if c >= 'a' && c <= 'z' { c & 0xDF } else { c }
+            }
+        } else if step == CONTRACTIONS {
+            t.contractions()
+        } else if step == NON_WORDS {
+            t.non_words()
+        } else if step == DROP_EMPTY {
+            t.drop_empty()
+        } else if step == JOIN {
+            let d = argument(program, i)
+            if !lone { t.join(program[d.from..d.to]) }
+            i = d.to
+        } else {
+            let n = std.bytes.load_u32_le(program, i)
+            i += 4
+            for _ in 0..n {
+                let key = argument(program, i)
+                let value = argument(program, key.to)
+                t.substitute(program[key.from..key.to], program[value.from..value.to], version)
+                i = value.to
+            }
+        }
+    }
+}
+
+/// Splits `data` at `sep`. False if that does not give `count` sentences.
+priv fn split(data: [u8], sep: u8, count: u64, mut spans: Vec<Span>) -> bool {
+    if count == 1 {
+        spans.push(Span { from: 0, to: data.len() })
+        return std.bytes.count_byte(data, sep) == 0
+    }
+    let from: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == sep {
+            if spans.len() == count { return false }
+            spans.push(Span { from: from, to: i })
+            from = i + 1
+        }
+    }
+    spans.push(Span { from: from, to: data.len() })
+    spans.len() == count
+}
