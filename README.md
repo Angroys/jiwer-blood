@@ -1,7 +1,8 @@
-# jiwer-blood
+# jiwer-blood: a JiWER alternative in Blood for word and character error rate
 
-[JiWER](https://github.com/jitsi/jiwer) 4.0.0 (word error rate, match error rate, word information lost and
-preserved, character error rate) rebuilt in the Blood language. Same functions, same results, same `import jiwer`.
+jiwer-blood is an independent rebuild of [JiWER](https://github.com/jitsi/jiwer) 4.0.0 in [Blood](https://github.com/anomalyco/blood) for calculating word error rate, match error rate, word information lost and preserved, and character error rate. It gives Python users the same functions, results, and `import jiwer` interface while running the core work in a compiled Blood library. Prebuilt wheels require a Mac with Apple silicon and macOS 15 or later, and this project is not made or endorsed by the authors of JiWER.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -94,3 +95,17 @@ JiWER is by Nik Vaessen and contributors, copyright 2018 - present 8x8, Inc., un
 rebuild has the same licence (`LICENSE`); its code is new, and it is not made or endorsed by the authors of JiWER.
 The choice among equally good alignments follows RapidFuzz by Max Bachmann (MIT, `licenses/LICENSE.rapidfuzz`). The
 Unicode tables are derived from the Unicode Character Database (`licenses/LICENSE.unicode`).
+
+## Questions
+
+### Can jiwer-blood replace JiWER in existing Python code?
+
+It passes all 82 of JiWER 4.0.0's own tests and supports the public API with unchanged import jiwer statements, though it is an independent rebuild not endorsed by the JiWER authors. Private helpers starting with an underscore do not exist, mocking jiwer.measures.process_words does not affect wer, and importlib.metadata.version('jiwer') only works if the original is also installed. Regex-based transformations and non-ASCII case changes still call Python's re or str, and prebuilt wheels require macOS 15 or later on Apple silicon.
+
+### How fast is jiwer-blood compared to JiWER?
+
+In measurements by this project on an Apple silicon Mac with Python 3.15 (medians of 15 runs against jiwer 4.0.0 with RapidFuzz 4.0.1), wer on 2,000 sentences took 3.1 ms versus 33.0 ms and cer took 5.0 ms versus 52.1 ms. Peak memory for wer on 20,000 sentences was 49 MB versus 111 MB. One transformation alone on one short sentence takes the same time in both because both call Python's re or str.
+
+### Does jiwer-blood return the same alignments as JiWER?
+
+Yes, its alignments match RapidFuzz 4.0.1, which JiWER 4.0.0 uses, including on long texts. You can switch back to the original for one run with BLOOD_OFF=jiwer when both are installed, or run pip uninstall jiwer-blood.
